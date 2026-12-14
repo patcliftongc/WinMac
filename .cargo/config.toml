@@ -10,3 +10,6 @@ linker = "tools/macos/gnullvm-cc.sh"
 # linker uses (Homebrew has no x86_64-w64-mingw32-clang, which cc-rs looks for).
 CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
 AR_x86_64_pc_windows_gnullvm = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+# clang needs MS extensions to honour mimalloc's const_seg pragmas for
+# process startup and thread teardown in the Windows CRT sections.
+CFLAGS_x86_64_pc_windows_gnullvm = "-fms-extensions"
