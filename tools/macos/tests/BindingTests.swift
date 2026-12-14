@@ -35,6 +35,17 @@ struct BindingTests {
         let updated = try load()
         precondition(updated.original == fixture.replacingOccurrences(of: "MOVE_UP = R", with: "move_up = W"))
         precondition(updated.values["move_up"] == "W")
+
+        // A change next to a different line ending must not swallow the following binding or tuning option.
+        let mixed = "move_up = T\r\nmove_up = R\nmove_down = K\r\n; keep\nmove_left = J\nmouse_speed = 2"
+        try mixed.write(to: map.file, atomically: true, encoding: .utf8)
+        map = try load()
+        map.values["move_up"] = "W"
+        map.values["move_left"] = "A"
+        try map.save()
+        let edited = try load()
+        precondition(edited.original == "move_up = T\r\nmove_up = W\nmove_down = K\r\n; keep\nmove_left = A\nmouse_speed = 2")
+        precondition(edited.values["move_up"] == "W" && edited.values["move_down"] == "K")
         print("Binding editor tests passed")
     }
 }

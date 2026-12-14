@@ -76,17 +76,21 @@ struct Bindings {
         guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
         // Preserve comments, tuning options and any bindings we didn't edit.
         let newline = original.contains("\r\n") ? "\r\n" : "\n"
-        var lines = original.components(separatedBy: newline)
+        var output = original
         for key in changed {
             let line = key + " = " + values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
-            if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
-                let comment = lines[index].firstIndex(of: ";").map { " " + lines[index][$0...] } ?? ""
-                lines[index] = line + comment
+            // A controls file edited on both Mac and Windows can mix LF and CRLF.
+            // Replace just the last matching line, leaving its terminator in place.
+            if let old = output.split(whereSeparator: \.isNewline).last(where: { Self.entry(String($0))?.0 == key }) {
+                let comment = old.firstIndex(of: ";").map { " " + old[$0...] } ?? ""
+                output.replaceSubrange(old.startIndex..<old.endIndex, with: line + comment)
+            } else if output.isEmpty || output.last?.isNewline == true {
+                output += line + newline
             } else {
-                lines.insert(line, at: lines.last == "" ? lines.count - 1 : lines.count)
+                output += newline + line
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
+        try output.write(to: file, atomically: true, encoding: .utf8)
     }
 }
