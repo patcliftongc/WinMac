@@ -34,6 +34,7 @@ use crate::hold::ValueWait;
 use crate::metal::stream::{Attachment, RenderStage};
 use crate::metal::texture::MetalTexture;
 use crate::metal::{Handle, Stream, format};
+use crate::metal_pass_samples::render_pass_samples;
 use crate::object::This;
 use crate::queue::Written;
 use winmac_shader::emit::root::{ParamKind, Visibility};
@@ -59,8 +60,29 @@ unsafe impl Sync for RectExpand {}
 const RECT_ARENA: usize = 1 << 20;
 /// Most idle arenas kept in [`RECT_ARENAS`].
 const RECT_ARENAS_KEPT: usize = 16;
-/// Idle arenas, the GPU done with them.
-static RECT_ARENAS: std::sync::Mutex<Vec<crate::metal::SharedBuffer>> = std::sync::Mutex::new(Vec::new());
+/// Idle arenas, the GPU done with them, paired with the frame they returned.
+static RECT_ARENAS: std::sync::Mutex<std::collections::VecDeque<(crate::metal::SharedBuffer, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Under governor pressure, trims idle rect arenas above a warm floor
+/// (oldest first, paced per pass) without touching active burst arenas.
+pub(crate) fn trim_rect_arenas(frame: u64) {
+    const RECT_PRESSURE_KEEP: usize = 4;
+    const RECT_IDLE_FRAMES: u64 = 60;
+    const RECT_TRIM_PER_PASS: usize = 2;
+
+    let dropped = {
+        let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::metal::texture::drain_idle_front(&mut idle, frame, RECT_PRESSURE_KEEP, RECT_IDLE_FRAMES, RECT_TRIM_PER_PASS)
+    };
+    if !dropped.is_empty()
+        && let Some(m) = crate::metal::metal()
+    {
+        for buf in dropped {
+            m.release(buf.handle);
+        }
+    }
+}
 
 /// A shared Metal buffer that a segment's rectangle-list draws carve their
 /// expanded vertices from ([`Segment::rect_room`]), and its size. A buffer
@@ -77,7 +99,7 @@ impl Drop for RectArena {
         if self.1 == RECT_ARENA {
             let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < RECT_ARENAS_KEPT {
-                idle.push(self.0);
+                idle.push_back((self.0, crate::frame::current()));
                 return;
             }
         }
@@ -257,7 +279,11 @@ impl Segment {
         let need = bytes.next_multiple_of(256);
         if !self.rect_arenas.last().is_some_and(|a| a.1 - self.rect_used >= need) {
             let size = if need <= RECT_ARENA { RECT_ARENA } else { need.next_multiple_of(65536) };
-            let idle = if size == RECT_ARENA { RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let idle = if size == RECT_ARENA {
+                RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop_back().map(|(b, _)| b)
+            } else {
+                None
+            };
             let buf = match idle {
                 Some(b) => b,
                 None => crate::metal::metal()?.new_buffer(size)?,
@@ -358,7 +384,6 @@ fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
 }
 
 /// One list's recording.
-#[derive(Default)]
 pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
@@ -400,6 +425,8 @@ pub(crate) struct Recording {
     pending_clears: Vec<PendingClear>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
+    /// The Metal formats of the open pass's colour attachments (0: none).
+    pass_formats: [u64; 8],
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
@@ -417,6 +444,51 @@ pub(crate) struct Recording {
     root_cache_next: usize,
 }
 
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            done: Vec::new(),
+            current: Segment::default(),
+            arg_fixes: ArgFixes::default(),
+            pipeline: 0,
+            roots: [Vec::new(), Vec::new()],
+            heaps: [0; 2],
+            heap_spans: [None; 2],
+            arg_buf: Vec::new(),
+            arg_places: Vec::new(),
+            stage_args: Vec::new(),
+            colors: Vec::new(),
+            depth: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            topology: 0,
+            blend: [1.0; 4],
+            stencil: 0,
+            index: None,
+            pass: None,
+            thread_counts: [0; 3],
+            vertex: [None; 16],
+            twin_uses: std::collections::HashMap::new(),
+            pending_twin_uses: Vec::new(),
+            texback_targets: Vec::new(),
+            pending_clears: Vec::new(),
+            pass_rpipe: None,
+            pass_formats: [0; 8],
+            pass_raster: None,
+            pass_vp_dirty: false,
+            pass_sc_dirty: false,
+            pass_blend_dirty: false,
+            pass_sref_dirty: false,
+            pass_vb_valid: 0,
+            cache_epoch: 0,
+            wrap_cache: [None; 8],
+            wrap_cache_next: 0,
+            root_cache: [None; 16],
+            root_cache_next: 0,
+        }
+    }
+}
+
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
 /// before the view's range does, a null view), and the shaders of the
 /// first few: what the GPU would fault on (a root view has no bounds).
@@ -429,46 +501,111 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
     }
 }
 
+/// Per-list Metal recording storage: lock-free while the list is open
+/// (single exclusive recorder thread), with closed segments published under
+/// a `Mutex` for cross-thread queue submission (`segments()`).
+///
+/// See `NOTICE` for earlier GPL-3.0-or-later sources.
+///
+/// Soundness invariant:
+/// - `recording` (`UnsafeCell<Option<Recording>>`) is only ever accessed by
+///   the exclusive recording thread while the list is open (`Create` / `Reset`
+///   -> recording calls -> `Close`) and in `Drop` (when the COM refcount hits
+///   zero).
+/// - `segments()` never touches `recording`; it only locks `published`.
+/// - `close()` publishes `r.done.clone()` into `published` after closing, and
+///   `reset()` clears `published` before opening the next recording.
+pub(crate) struct MetalSlot {
+    recording: std::cell::UnsafeCell<Option<Recording>>,
+    published: std::sync::Mutex<Vec<Arc<Segment>>>,
+}
+
+// SAFETY: D3D12 guarantees an open command list has one exclusive recording
+// thread between `Create`/`Reset` and `Close`; `published` is synchronized by
+// a `Mutex` for cross-thread queue submission (`segments()`).
+unsafe impl Sync for MetalSlot {}
+
+impl MetalSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            recording: std::cell::UnsafeCell::new(None),
+            published: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Runs `f` on the list's `Recording` without locking.
+    ///
+    /// # Safety
+    /// Caller must be the single exclusive recording thread for this open list
+    /// and must not re-enter `with_recording_mut` on the same list.
+    #[inline]
+    unsafe fn with_recording_mut<R>(&self, f: impl FnOnce(&mut Recording) -> R) -> R {
+        // SAFETY: exclusive open-list recorder invariant upheld by caller.
+        let slot = unsafe { &mut *self.recording.get() };
+        let r = slot.get_or_insert_with(Recording::default);
+        f(r)
+    }
+
+    fn publish(&self, segments: Vec<Arc<Segment>>) {
+        *self.published.lock().unwrap_or_else(|e| e.into_inner()) = segments;
+    }
+
+    fn clear_published(&self) {
+        self.published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn segments(&self) -> Vec<Arc<Segment>> {
+        self.published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
-fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
-    // SAFETY: called from the list's own methods.
+fn with_state<R>(this: This, f: impl FnOnce(&mut Recording) -> R) -> R {
+    // SAFETY: called from the list's own methods on the exclusive recording
+    // thread while the list is open.
     let list = unsafe { &*this.cast::<List>() };
-    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
-    f(&mut *r);
+    unsafe { list.metal.with_recording_mut(f) }
 }
 
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
-    // SAFETY: called from the list's own methods.
+    // SAFETY: called from the list's own methods on the exclusive recording
+    // thread while the list is open.
     let list = unsafe { &*this.cast::<List>() };
-    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
-    let epoch = crate::metal::memory::move_epoch();
-    if r.current.move_epoch == 0 {
-        r.current.move_epoch = epoch;
-        r.cache_epoch = epoch;
-    } else if r.cache_epoch != epoch {
-        r.wrap_cache = [None; 8];
-        r.root_cache = [None; 16];
-        r.cache_epoch = epoch;
+    unsafe {
+        list.metal.with_recording_mut(|r| {
+            let epoch = crate::metal::memory::move_epoch();
+            if r.current.move_epoch == 0 {
+                r.current.move_epoch = epoch;
+                r.cache_epoch = epoch;
+            } else if r.cache_epoch != epoch {
+                r.wrap_cache = [None; 8];
+                r.root_cache = [None; 16];
+                r.cache_epoch = epoch;
+            }
+            // Pin directly into `r.current.pins` so wraps already pinned by this
+            // segment never touch `PIN_STATE` again.
+            let mut pins = std::mem::take(&mut r.current.pins);
+            crate::metal::memory::collecting_into(&mut pins, || f(r));
+            r.current.pins = pins;
+        });
     }
-    // Pin directly into `r.current.pins` so wraps already pinned by this
-    // segment never touch `PIN_STATE` again.
-    let mut pins = std::mem::take(&mut r.current.pins);
-    crate::metal::memory::collecting_into(&mut pins, || f(&mut *r));
-    r.current.pins = pins;
 }
 
 /// The list's segments to submit: those it closed, in order.
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
-    // SAFETY: the queue passes lists the title submits.
+    // SAFETY: the queue passes lists the title submits; reads only `published`.
     let list = unsafe { &*this.cast::<List>() };
-    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
+    list.metal.segments()
 }
 
 impl Recording {
@@ -576,13 +713,14 @@ impl Recording {
         }
         let mut a = c.a;
         let first = a.slice;
+        let samples = c.tex.samples;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
         if c.depth {
             let has_stencil = format::has_stencil(c.tex.format);
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
                 let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, samples, layers);
                 stream.end_pass();
             };
             if layered && first == 0 {
@@ -602,19 +740,19 @@ impl Recording {
         } else {
             a.load = 1;
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -651,6 +789,40 @@ impl Recording {
             }
         }
         self.pending_clears = keep;
+    }
+
+    /// Flushes prior pending clears in order if any existing clear overlaps
+    /// `(backing, level, slice..slice+slice_count)` without being the exact
+    /// same subresource view that will be replaced or merged.
+    fn flush_overlapping_clears(
+        &mut self,
+        backing: Handle,
+        level: u16,
+        slice: u16,
+        slice_count: u32,
+        is_depth: bool,
+        exact_tex: Handle,
+    ) {
+        let start = u32::from(slice);
+        let end = start.saturating_add(slice_count.max(1));
+        let overlaps = self.pending_clears.iter().any(|c| {
+            if c.tex.handle != backing || c.a.level != level {
+                return false;
+            }
+            if c.depth == is_depth
+                && c.a.texture == exact_tex
+                && c.a.slice == slice
+                && c.slice_count == slice_count
+            {
+                return false;
+            }
+            let cs = u32::from(c.a.slice);
+            let ce = cs.saturating_add(c.slice_count.max(1));
+            cs < end && start < ce
+        });
+        if overlaps {
+            self.flush_pending_clears("overlapping clear");
+        }
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -911,6 +1083,10 @@ impl Recording {
                                 _ => None,
                             };
                             let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k) else { return false };
+                            // `WINMAC_RAY_QUERIES=1`: said once a program, at its first dispatch that traces.
+                            if positions.is_none() && crate::mac_switches::ray_queries() {
+                                crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
+                            }
                             self.current.structures.extend(kept);
                             Some(if positions.is_some() { array } else { header })
                         }
@@ -1227,7 +1403,11 @@ impl Recording {
             no_target_size,
         };
         if self.pass == Some(key) {
-            return true;
+            self.apply_pending_twin_uses();
+            // A twin sync can end the open pass.
+            if self.pass == Some(key) {
+                return true;
+            }
         }
         self.end_pass();
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
@@ -1242,8 +1422,6 @@ impl Recording {
                     size = smallest(size, dims);
                     let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
                     layers = layers.min(eff_layers);
-                    t.written.store(crate::frame::current(), Ordering::Relaxed);
-                    crate::metal::texture::note_target(&t);
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
@@ -1252,9 +1430,6 @@ impl Recording {
                 None => color_meta.push(None),
             }
         }
-        for res in back_colors {
-            self.note_texback(res);
-        }
         let depth = self.depth.and_then(|r| {
             let (_, words) = r.key();
             let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
@@ -1262,6 +1437,28 @@ impl Recording {
             let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
             Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
         });
+        let color_samples = color_meta.iter().flatten().map(|(_, t, _, _)| t.samples);
+        let depth_samples = depth.as_ref().map(|(_, t, _, _, _, _, _)| t.samples);
+        // Stencil uses the same texture as depth, including for layered views.
+        let samples = match render_pass_samples(color_samples, depth_samples) {
+            Ok(samples) => samples,
+            Err((expected, found)) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(expected, found, "metal: a draw with mixed attachment sample counts was dropped");
+                }
+                self.pending_twin_uses.clear();
+                return false;
+            }
+        };
+        self.apply_pending_twin_uses();
+        for (_, t, _, _) in color_meta.iter().flatten() {
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(t);
+        }
+        for res in back_colors {
+            self.note_texback(res);
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
@@ -1275,7 +1472,11 @@ impl Recording {
             layers = 1;
         }
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        let mut formats = [0u64; 8];
+        for (i, entry) in color_meta.into_iter().enumerate() {
+            if let (Some((_, _, _, view_format)), Some(f)) = (&entry, formats.get_mut(i)) {
+                *f = *view_format;
+            }
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -1308,6 +1509,7 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
+        self.pass_formats = formats;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
@@ -1365,7 +1567,7 @@ impl Recording {
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
             size,
-            1,
+            samples,
             layers,
         );
         self.pass = Some(key);
@@ -1411,7 +1613,6 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
-        self.apply_pending_twin_uses();
         if !self.pass() {
             self.stage_args = stages;
             return None;
@@ -1450,9 +1651,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let rpipe = p.handle_for(&self.pass_formats);
+        if self.pass_rpipe != Some((rpipe, p.depth)) {
+            s.render_pipeline(rpipe, p.depth);
+            self.pass_rpipe = Some((rpipe, p.depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -1537,6 +1739,54 @@ impl Recording {
         Some(p)
     }
 
+    /// ActivateRays normally initializes this buffer before EvaluateRayRequests
+    /// adds validity flags to its packed directions. When activation is skipped,
+    /// the memory can still contain three-word hits from RaytraceVBuffer.
+    /// Start with the same zeroed storage as an unaliased allocation. Setting
+    /// bit 31 here would reject every ray before evaluation.
+    fn initialize_probe_rays(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let Some((shader, _)) = p.stages.first() else { return };
+        // CS_ScreenProbes_EvaluateRayRequests, with and without ray binning.
+        if !matches!(shader.hash.as_str(), "cb6adcc6da2613ff" | "aff1236477734c5c") {
+            return;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("WINMAC_METAL_INIT_PROBE_RAYS").as_deref() == Ok("1"))
+            || crate::ray_skip::parts_at(false) & crate::ray_skip::ACTIVATE == 0
+            || crate::pipeline::builder_runs()
+        {
+            return;
+        }
+
+        // Both programs read and write a uint per ray at table 1, byte 416.
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some(view) = crate::descriptor::view(table + 416) else { return };
+        if !matches!(&*view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
+            return;
+        }
+        let Some((va, size)) = crate::descriptor::host::buffer_range(&view) else { return };
+        self.clear_probe_directions(va, size);
+    }
+
+    fn clear_probe_directions(&mut self, va: u64, size: u64) {
+        // One 32-bit direction per lane, 128 lanes per probe.
+        if size == 0 || !size.is_multiple_of(128 * 4) || size > 16 * 1024 * 1024 {
+            return;
+        }
+        let Some(place) = self.translate_cached(va, size) else { return };
+        if (place.left as u64) < size {
+            return;
+        }
+        let stream = &mut self.current.stream;
+        stream.barrier();
+        stream.fill(place.handle, place.offset, size, 0);
+        stream.fix_place(0, 1, va, size);
+        stream.barrier();
+        self.current.gpu_writes.push((va as usize, size as usize));
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::info!(size, "Metal initialized probe ray directions before evaluation"));
+    }
+
     /// Runs `WINMAC_AMBIENT=estimate` passes on Metal right after matching
     /// compute dispatches (matching `draw::State::ambient`).
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -1583,8 +1833,25 @@ impl Recording {
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
                 crate::ambient_estimate::metal_raise(s, k, light, depth);
             }
-        } else if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
-            crate::ambient_estimate::metal_hold(s, k, reflections);
+            if let Some(cloth) = image(ResourceType::Uav, crate::ambient::CLOTH) {
+                crate::ambient_estimate::metal_hold_cloth(s, k, cloth);
+            }
+        } else if role & crate::ambient_estimate::MARKS_WATER_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_water_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::MARKS_ALPHA_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_alpha_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::HOLDS_FLOAT_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FILL) {
+                crate::ambient_estimate::metal_hold_float(s, k, reflections);
+            }
+        } else if role & crate::ambient::ENDS_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                crate::ambient_estimate::metal_hold(s, k, reflections);
+            }
         }
     }
 
@@ -1754,7 +2021,13 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
-    with_state(this, |r| r.close_with(uploads));
+    let done = with_state(this, |r| {
+        r.close_with(uploads);
+        r.done.clone()
+    });
+    // SAFETY: called from the list's own methods; publishes closed segments
+    // under the mutex for cross-thread queue submission (`segments()`).
+    unsafe { &*this.cast::<List>() }.metal.publish(done);
     crate::object::S_OK
 }
 
@@ -1762,8 +2035,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    let list = unsafe { &*this.cast::<List>() };
+    let old = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    list.metal.clear_published();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
@@ -1771,6 +2045,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         arg_places.clear();
         *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
     });
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     drop(old);
     crate::object::S_OK
 }
@@ -1781,6 +2058,9 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     with_state(this, |r| r.pipeline = pipeline as usize);
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -1982,6 +2262,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2009,6 +2290,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         let Ok(geometry) = r.geometry_draw() else {
             return;
@@ -2043,6 +2325,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
@@ -2269,6 +2552,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         r.current.keep.push(target);
         r.note_texback(desc.output);
     });
+    crate::frame_budget::temporal(desc.input_size, desc.output_size);
     true
 }
 
@@ -2335,8 +2619,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        r.initialize_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.barrier_after {
+            r.current.stream.barrier();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -2747,6 +3035,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                 return;
             }
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
+            r.flush_overlapping_clears(t.handle, a.level, a.slice, slice_count, false, a.texture);
             r.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
             });
@@ -2785,6 +3074,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+            r.flush_overlapping_clears(t.handle, a.level, a.slice, slice_count, true, a.texture);
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
             if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
@@ -2854,7 +3144,9 @@ impl Recording {
     /// (`metal-bridge.sh`, as `crate::indirect` clamps them). False if it
     /// cannot run (counted as an indirect call dropped): other signatures,
     /// records or a count outside the wraps, geometry pipelines.
-    fn indirect(&mut self, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) -> bool {
+    fn indirect(
+        &mut self, list: This, signature: This, max: u32, (records, offset): (This, u64), (count, count_offset): (This, u64),
+    ) -> bool {
         use crate::metal::stream::Indirect;
         static WHY_LOG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         let topo = self.topology;
@@ -2876,6 +3168,10 @@ impl Recording {
             10 => 3,
             _ => return why(1, "unknown kind"),
         };
+        // One recorded graphics call, regardless of how many GPU records run.
+        if kind != 2 {
+            super::count_masked(list);
+        }
         if max == 0 {
             return true;
         }
@@ -2931,10 +3227,14 @@ impl Recording {
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
+            self.initialize_probe_rays(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.barrier_after {
+                self.current.stream.barrier();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
@@ -3079,7 +3379,7 @@ impl Recording {
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
     with(this, |r| {
-        let _ = r.indirect(signature, max, records, offset, count, count_offset);
+        let _ = r.indirect(this, signature, max, (records, offset), (count, count_offset));
     });
 }
 
@@ -3245,20 +3545,20 @@ impl Recording {
                     let row = u64::from(bw) * fe;
                     let image = row * u64::from(bh);
                     let bytes = (image * u64::from(src_size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(scratch) = crate::metal::metal().and_then(|m| m.blit_scratch(bytes)) else {
                         return false;
                     };
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
+                    s.download(from.handle, level, slice, origin, src_size, scratch, 0, row, image);
                     s.barrier();
-                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
+                    s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
-                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.current.temp_buffers.push(TempBuffer(scratch));
                     return true;
                 }
                 let whole = level_size(&from, level);
@@ -3275,7 +3575,7 @@ impl Recording {
                     let row = u64::from(size[0]) * 4;
                     let image = row * u64::from(size[1]);
                     let bytes = (image * u64::from(size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(scratch) = crate::metal::metal().and_then(|m| m.blit_scratch(bytes)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3284,13 +3584,13 @@ impl Recording {
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, size, buf.handle, 0, row, image);
+                    s.download(from.handle, level, slice, origin, size, scratch, 0, row, image);
                     s.barrier();
-                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
+                    s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, size);
                     s.barrier();
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
-                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.current.temp_buffers.push(TempBuffer(scratch));
                     self.note_texback(dst.resource);
                     return true;
                 }
@@ -3573,6 +3873,38 @@ extern "system" fn clear_unordered_float(
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
+/// Converts `ClearUnorderedAccessViewUint` channel values into float bits for
+/// non-integer Metal textures. UNORM/SNORM formats copy the low channel bits
+/// as normalized values (D3D12 spec), matching Metal's `texture::write(float4)`
+/// conversion back to fixed-point storage.
+fn uav_uint_clear_words(view_format: u64, vals: [u32; 4]) -> [u32; 4] {
+    match view_format {
+        format::mtl::A8_UNORM
+        | format::mtl::R8_UNORM
+        | format::mtl::RG8_UNORM
+        | format::mtl::RGBA8_UNORM
+        | format::mtl::RGBA8_UNORM_SRGB
+        | format::mtl::BGRA8_UNORM
+        | format::mtl::BGRA8_UNORM_SRGB => vals.map(|u| ((u & 0xff) as f32 / 255.0).to_bits()),
+        format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => {
+            vals.map(|u| (((u as i8) as f32 / 127.0).clamp(-1.0, 1.0)).to_bits())
+        }
+        format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => {
+            vals.map(|u| ((u & 0xffff) as f32 / 65535.0).to_bits())
+        }
+        format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => {
+            vals.map(|u| (((u as i16) as f32 / 32767.0).clamp(-1.0, 1.0)).to_bits())
+        }
+        format::mtl::RGB10A2_UNORM => [
+            ((vals[0] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[1] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[2] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[3] & 0x3) as f32 / 3.0).to_bits(),
+        ],
+        _ => vals.map(|u| (u as f32).to_bits()),
+    }
+}
+
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
@@ -3733,7 +4065,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            vals.map(|u| (u as f32).to_bits())
+            uav_uint_clear_words(view_format, vals)
         } else {
             vals
         };
@@ -3812,7 +4144,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
@@ -4143,6 +4475,33 @@ mod tests {
         m.release(pipeline.handle);
     }
 
+    #[test]
+    fn skipped_probe_activation_clears_only_the_direction_range() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED skipped_probe_activation_clears_only_the_direction_range: no Metal bridge");
+            return;
+        };
+        let buffer = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        // SAFETY: the entire test buffer is idle until submission.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0x5a, len as usize) };
+        let mut r = Recording::default();
+        let start = at as u64 + 512;
+        r.clear_probe_directions(start, 508);
+        assert!(r.current.gpu_writes.is_empty());
+        r.clear_probe_directions(start, 1024);
+        assert_eq!(r.current.gpu_writes, [(start as usize, 1024)]);
+        let serial = m.submit(&mut r.current.stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the GPU is done and the wrap is still live.
+        let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len as usize) };
+        assert!(bytes[..512].iter().all(|&v| v == 0x5a));
+        assert!(bytes[512..1536].iter().all(|&v| v == 0));
+        assert!(bytes[1536..].iter().all(|&v| v == 0x5a));
+        crate::metal::memory::unwrap(at as usize, 0);
+    }
+
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for
     /// both `Depth16Unorm` and `Depth32Float_Stencil8`, plus `K_CLEAR_UAV` for
     /// buffers and partial-rect 2D textures on real Apple Silicon Metal hardware.
@@ -4229,5 +4588,131 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn recording_default_blend_factor_is_ones() {
+        assert_eq!(Recording::default().blend, [1.0; 4]);
+    }
+
+    #[test]
+    fn uav_uint_clear_words_normalizes_unorm_and_snorm_formats() {
+        let as_floats = |fmt: u64, vals: [u32; 4]| uav_uint_clear_words(fmt, vals).map(f32::from_bits);
+        assert_eq!(
+            as_floats(format::mtl::RGBA8_UNORM, [0, 1, 128, 0xffff_ffff]),
+            [0.0, 1.0 / 255.0, 128.0 / 255.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA8_SNORM, [0, 0x7f, 0x80, 0xffff_ffff]),
+            [0.0, 1.0, -1.0, -1.0 / 127.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA16_UNORM, [0, 1, 32768, 0xffff]),
+            [0.0, 1.0 / 65535.0, 32768.0 / 65535.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA16_SNORM, [0, 0x7fff, 0x8000, 0xffff]),
+            [0.0, 1.0, -1.0, -1.0 / 32767.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGB10A2_UNORM, [0, 511, 1023, 1]),
+            [0.0, 511.0 / 1023.0, 1.0, 1.0 / 3.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGB10A2_UNORM, [0, 0, 0, 3]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::R32_FLOAT, [0, 2, 5, 10]),
+            [0.0, 2.0, 5.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn metal_slot_reset_record_close_segments_reuse() {
+        let slot = MetalSlot::new();
+        assert!(slot.segments().is_empty());
+
+        // First recording: open -> record -> close -> publish.
+        let done = unsafe {
+            slot.with_recording_mut(|r| {
+                r.pipeline = 0x1234;
+                r.arg_buf.reserve(64);
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        assert_eq!(done.len(), 1);
+        assert!(slot.segments().is_empty(), "not visible until publish");
+        slot.publish(done);
+        let first = slot.segments();
+        assert_eq!(first.len(), 1);
+
+        // Reset clears published segments while retaining scratch capacity.
+        slot.clear_published();
+        assert!(slot.segments().is_empty());
+        let cap_after_reset = unsafe {
+            slot.with_recording_mut(|r| {
+                let arg_buf = std::mem::take(&mut r.arg_buf);
+                let stage_args = std::mem::take(&mut r.stage_args);
+                let mut arg_places = std::mem::take(&mut r.arg_places);
+                arg_places.clear();
+                *r = Recording {
+                    pipeline: 0x5678,
+                    arg_buf,
+                    arg_places,
+                    stage_args,
+                    ..Default::default()
+                };
+                r.arg_buf.capacity()
+            })
+        };
+        assert!(cap_after_reset >= 64);
+
+        // Second recording publishes fresh segments without affecting `first`.
+        let done2 = unsafe {
+            slot.with_recording_mut(|r| {
+                assert_eq!(r.pipeline, 0x5678);
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        slot.publish(done2);
+        let second = slot.segments();
+        assert_eq!(second.len(), 1);
+        assert!(!Arc::ptr_eq(&first[0], &second[0]));
+    }
+
+    #[test]
+    fn metal_slot_concurrent_segments_reads_after_close() {
+        let slot = MetalSlot::new();
+        let done = unsafe {
+            slot.with_recording_mut(|r| {
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        let expected = Arc::as_ptr(&done[0]) as usize;
+        slot.publish(done);
+
+        std::thread::scope(|scope| {
+            let slot = &slot;
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(scope.spawn(move || {
+                    for _ in 0..64 {
+                        let segs = slot.segments();
+                        assert_eq!(segs.len(), 1);
+                        assert_eq!(Arc::as_ptr(&segs[0]) as usize, expected);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
