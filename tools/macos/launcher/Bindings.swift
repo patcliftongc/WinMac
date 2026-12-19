@@ -63,6 +63,14 @@ struct Bindings {
 
     var buttons: [String] { actions.filter { $0.hasPrefix("pad_") }.compactMap { defaults[$0] } }
     var changed: [String] { actions.filter { values[$0] != saved[$0] } }
+    /// Keyboard and mouse actions the file binds to something other than today's default. A later release's new
+    /// defaults never replace these; the launcher offers to reset them instead.
+    var customized: [String] { actions.filter { !$0.hasPrefix("pad_") && !Self.same(saved[$0], defaults[$0]) } }
+
+    static func same(_ a: String?, _ b: String?) -> Bool {
+        let keys = { (v: String?) in (v ?? "").uppercased().components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+        return keys(a) == keys(b)
+    }
 
     func valid(_ action: String) -> Bool {
         let value = (values[action] ?? "").trimmingCharacters(in: .whitespaces).uppercased()
@@ -71,26 +79,55 @@ struct Bindings {
         return value.components(separatedBy: ",").allSatisfy { Self.keys.contains($0.trimmingCharacters(in: .whitespaces)) }
     }
 
+    // Treat CRLF as one newline and preserve each separator in mixed files.
+    private var fileLines: [String] {
+        original.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private func writeLines(_ lines: [String]) throws {
+        var endings = original.lazy.filter(\.isNewline).makeIterator()
+        let fallback = original.contains("\r\n") ? "\r\n" : "\n"
+        var output = ""
+        for (index, line) in lines.enumerated() {
+            if index > 0 { output += endings.next().map(String.init) ?? fallback }
+            output += line
+        }
+        try output.write(to: file, atomically: true, encoding: .utf8)
+    }
+
     func save() throws {
         guard changed.allSatisfy(valid) else { throw CocoaError(.fileWriteInvalidFileName) }
         guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
         // Preserve comments, tuning options and any bindings we didn't edit.
-        let newline = original.contains("\r\n") ? "\r\n" : "\n"
-        var output = original
+        var lines = fileLines
         for key in changed {
-            let line = key + " = " + values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
-            // A controls file edited on both Mac and Windows can mix LF and CRLF.
-            // Replace just the last matching line, leaving its terminator in place.
-            if let old = output.split(whereSeparator: \.isNewline).last(where: { Self.entry(String($0))?.0 == key }) {
-                let comment = old.firstIndex(of: ";").map { " " + old[$0...] } ?? ""
-                output.replaceSubrange(old.startIndex..<old.endIndex, with: line + comment)
-            } else if output.isEmpty || output.last?.isNewline == true {
-                output += line + newline
+            // A binding put back to its default is written commented out, so later defaults reach it.
+            let value = values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
+            let isDefault = Self.same(value, defaults[key])
+            let line = key + " = " + value
+            if isDefault {
+                // Every line for it, or an earlier one would take over.
+                for index in lines.indices where Self.entry(lines[index])?.0 == key { lines[index] = "; " + lines[index] }
+            } else if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
+                let comment = lines[index].firstIndex(of: ";").map { " " + lines[index][$0...] } ?? ""
+                lines[index] = line + comment
             } else {
-                output += newline + line
+                lines.insert(line, at: lines.last == "" ? lines.count - 1 : lines.count)
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try output.write(to: file, atomically: true, encoding: .utf8)
+        try writeLines(lines)
+    }
+
+    /// Comments out every keyboard and mouse binding in the file, so each key follows the current default.
+    /// Options (sensitivity and the rest) and controller mappings stay as they are.
+    func resetKeys() throws {
+        guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
+        guard !original.isEmpty else { return }
+        let lines = fileLines.map { line in
+            guard let key = Self.entry(line)?.0, !key.hasPrefix("pad_"), defaults[key] != nil else { return line }
+            return "; " + line
+        }
+        try writeLines(lines)
     }
 }
