@@ -66,12 +66,17 @@ run_build() {
     zsh "$fixture/tools/macos/build-crossover-wine.sh" > "$fixture/log" 2>&1
 }
 
+# Wine can keep its own copy of the driver in a previously used play prefix.
+driver=target/wineprefix-play/drive_c/windows/system32/drivers/winebus.sys
 prepare upgrade
+mkdir -p "$tmp/upgrade/${driver:h}"
+print 'previous driver' > "$tmp/upgrade/$driver"
 run_build upgrade || { cat "$tmp/upgrade/log"; fail "upgrade failed"; }
 prefix="$tmp/upgrade/target/wine-cx"
 [[ -f $prefix/lib/wine/x86_64-unix/winebus.so ]] || fail "existing Wine did not gain the SDL controller bus"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winebus.so")" == 'rebuilt dlls/winebus.sys/winebus.so' ]] || fail "wrong controller bus installed"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/winebus.sys")" == 'rebuilt dlls/winebus.sys/x86_64-windows/winebus.sys' ]] || fail "wrong controller bus driver installed"
+cmp "$prefix/lib/wine/x86_64-windows/winebus.sys" "$tmp/upgrade/$driver" || fail "stale controller driver in play prefix"
 [[ -f $prefix/lib/wine/x86_64-unix/winecoreaudio.so ]] || fail "existing Wine did not gain the patched CoreAudio driver"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winecoreaudio.so")" == 'rebuilt dlls/winecoreaudio.drv/winecoreaudio.so' ]] || fail "wrong CoreAudio driver installed"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
@@ -83,7 +88,13 @@ grep -q '^SDL2_LIBS=' "$args" || fail "SDL library flags missing"
 expected_stamp="$(zsh "$tmp/upgrade/tools/macos/build-crossover-wine.sh" --stamp)"
 [[ "$(< "$prefix/.winmac-patches")" == "$expected_stamp" ]] || fail "successful upgrade kept the previous stamp"
 
+prepare unused
+run_build unused || { cat "$tmp/unused/log"; fail "upgrade without play prefix failed"; }
+[[ ! -e $tmp/unused/target/wineprefix-play ]] || fail "upgrade created a play prefix"
+
 prepare missing-sdl
+mkdir -p "$tmp/missing-sdl/${driver:h}"
+print 'previous driver' > "$tmp/missing-sdl/$driver"
 if run_build missing-sdl 1; then fail "configure without SDL was accepted"; fi
 grep -q 'configure did not find SDL2' "$tmp/missing-sdl/log" || { cat "$tmp/missing-sdl/log"; fail "wrong configure error"; }
 prefix="$tmp/missing-sdl/target/wine-cx"
@@ -91,4 +102,5 @@ prefix="$tmp/missing-sdl/target/wine-cx"
 [[ "$(< "$prefix/.winmac-patches")" == previous-install ]] || fail "failed build changed the previous stamp"
 [[ ! -e $prefix/lib/wine/x86_64-unix/winebus.so ]] || fail "failed build installed controller bus"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "failed build changed D3DMetal"
-print 'controller build: 2 checks passed'
+[[ "$(< "$tmp/missing-sdl/$driver")" == 'previous driver' ]] || fail "failed build changed the play prefix driver"
+print 'controller build: 3 checks passed'
