@@ -2460,23 +2460,30 @@ static NTSTATUS present(void *p)
                 if (@available(macOS 26.0, *)) {
                     NSUInteger in_w = snap_w, in_h = snap_h;
                     NSUInteger out_w = src.width, out_h = src.height;
+                    BOOL mfx_split = split;
                     id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
                         src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
-                        split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
+                        mfx_split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
                         in_w, in_h, out_w, out_h);
                     if (fg) fg_ui_color_extra_usage |= fg.colorTextureUsage;
                     // The native interpolator remains available if projection cannot encode.
-                    if (split && (!fg || (src.usage & fg.uiTextureUsage) != fg.uiTextureUsage
-                                  || (fg_curr_color.usage & fg.colorTextureUsage) != fg.colorTextureUsage
-                                  || (fg_depth_r32f.usage & fg.depthTextureUsage) != fg.depthTextureUsage
-                                  || (fg_motion_snap.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) {
+                    if (mfx_split && (!fg || (src.usage & fg.uiTextureUsage) != fg.uiTextureUsage
+                                      || (fg_curr_color.usage & fg.colorTextureUsage) != fg.colorTextureUsage
+                                      || (fg_depth_r32f.usage & fg.depthTextureUsage) != fg.depthTextureUsage
+                                      || (fg_motion_snap.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) {
                         static dispatch_once_t m3_split_fb_once;
                         dispatch_once(&m3_split_fb_once, ^{
                             fprintf(stderr, "winmac_metal: FG UI split fallback (m3): fg=%d src_u=0x%lx/0x%lx cur_u=0x%lx/0x%lx\n",
                                     fg != nil, (unsigned long)src.usage, (unsigned long)(fg ? fg.uiTextureUsage : 0),
                                     (unsigned long)fg_curr_color.usage, (unsigned long)(fg ? fg.colorTextureUsage : 0));
                         });
-                        split = NO;
+                        BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg
+                            && fg_project_color_format(src.pixelFormat)
+                            && (fg_curr_color.usage & fg.colorTextureUsage) == fg.colorTextureUsage
+                            && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
+                            && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage;
+                        mfx_split = NO;
+                        if (!keep_proj_split) split = NO;
                         fg = mfx_get_frame_interpolator(src.pixelFormat, MTLPixelFormatR32Float,
                             fg_motion_snap.pixelFormat, MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h);
                         if (fg) fg_ui_color_extra_usage |= fg.colorTextureUsage;
@@ -2490,12 +2497,13 @@ static NTSTATUS present(void *p)
                         // The normal history blit copies src into cur_c. Passing src as
                         // the comparison texture leaves all scene pixels eligible for
                         // projection. The overlay is drawn once on each drawable below.
+                        BOOL fmt_ok = fg_project_color_format(src.pixelFormat);
                         BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
                             && fg_project_size(in_w, in_h, out_w, out_h)
-                            && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead);
-                        BOOL project = fg_project_enabled && !fg_project_failed
+                            && fmt_ok && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead);
+                        BOOL project = fg_project_enabled && !fg_project_failed && fmt_ok
                             && ((split && fg_project_size(in_w, in_h, out_w, out_h)
-                                 && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead))
+                                 && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead))
                                 || separate);
                         if (project) out_u |= MTLTextureUsageShaderWrite;
                         BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
@@ -2610,7 +2618,7 @@ static NTSTATUS present(void *p)
                                     fg.depthTexture = fg_depth_r32f;
                                     fg.motionTexture = fg_motion_snap;
                                     // The cache keys on UI format. Unsplit entries never bind UI.
-                                    if (split) {
+                                    if (mfx_split) {
                                         fg.uiTexture = src;
                                         fg.uiTextureComposited = YES;
                                     }
@@ -2634,7 +2642,7 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = nil;
                                     fg.depthTexture = nil;
                                     fg.motionTexture = nil;
-                                    if (split) fg.uiTexture = nil;
+                                    if (mfx_split) fg.uiTexture = nil;
                                     fg.outputTexture = nil;
                                 } else if (!fg_was_projected) {
                                     static dispatch_once_t notice;
@@ -2657,7 +2665,7 @@ static NTSTATUS present(void *p)
                                             near_p, far_p, fov_d, dt, (int)split,
                                             (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
                                 }
-                                if (split && !projected) {
+                                if (mfx_split && !projected) {
                                     static dispatch_once_t m3_ui_split_once;
                                     dispatch_once(&m3_ui_split_once, ^{
                                         fprintf(stderr, "winmac_metal: FG single-plane UI split active (m3, %lux%lu fmt=%lu)\n",
@@ -3899,7 +3907,18 @@ static BOOL fg_composite_blend(const struct graphics_args *a)
     const u64 over = 1 | (MTLBlendFactorOne << 1) | (MTLBlendFactorOneMinusSourceAlpha << 6)
         | (MTLBlendFactorOne << 14) | (MTLBlendFactorOneMinusSourceAlpha << 19)
         | ((u64)MTLColorWriteMaskAll << 27);
-    return a->colors[0] == MTLPixelFormatRGBA8Unorm && a->blend[0] == over;
+    if (a->colors[0] == MTLPixelFormatRGBA8Unorm)
+        return a->blend[0] == over;
+    if (a->colors[0] == MTLPixelFormatRGB10A2Unorm || a->colors[0] == MTLPixelFormatBGR10A2Unorm) {
+        u64 b = a->blend[0];
+        u64 srgb = (b >> 1) & 31, drgb = (b >> 6) & 31, orgb = (b >> 11) & 7, mask = (b >> 27) & 15;
+        return (b & 1)
+            && (srgb == MTLBlendFactorOne || srgb == MTLBlendFactorSourceAlpha)
+            && drgb == MTLBlendFactorOneMinusSourceAlpha
+            && orgb == MTLBlendOperationAdd
+            && (mask & 7) == 7;
+    }
+    return NO;
 }
 
 #if WINMAC_HAVE_MTL4
