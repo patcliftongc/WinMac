@@ -697,8 +697,9 @@ and older input (delayed, then queued, until the pad stopped). The patch keeps
 at most 32 unread reports (dropping the oldest, as native HID's 32-report ring
 does) and coalesces consecutive SDL absolute-axis events per device into one
 report before the bus returns reports. Buttons, hats and relative motion keep
-their order. Not measured on any Apple family yet. `./setup.sh` rebuilds and
-installs `winebus.sys` and `winebus.so`.
+their order. Measured on Apple family 9 (M4 Pro, 24 GB, macOS 27.3) only: with a
+Gulikit TT Max in XInput mode, the delayed and queued controller input
+stopped. `./setup.sh` rebuilds and installs `winebus.sys` and `winebus.so`.
 
 ### `setupapi-devinst-lock.patch`: a crash when a controller appears
 

@@ -11,8 +11,11 @@ stops sending). Native HID keeps a 32-report ring instead.
 Keep at most 32 unread reports in ext->reports, dropping the oldest, and
 coalesce consecutive SDL absolute-axis events per device into one report
 in the SDL backend before returning them. Buttons, hats, ball motion and
-device events still queue their own reports, in order. Not measured on
-any Apple family yet.
+device events still queue their own reports, in order.
+
+Measured on Apple family 9 (M4 Pro, 24 GB, macOS 27.3) only: with a
+Gulikit TT Max in XInput mode, the delayed and queued controller input
+stopped.
 
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
 tools/macos/build-crossover-wine.sh.
@@ -22,7 +25,7 @@ tools/macos/build-crossover-wine.sh.
  #define HIDRAW_FIXUP_DUALSHOCK_BT 0x1
  #define HIDRAW_FIXUP_DUALSENSE_BT 0x2
  
-+/* Native HID keeps at most 32 unread input reports; older ones are dropped so a burning
++/* Native HID keeps at most 32 unread input reports; older ones are dropped so a busy
 + * device cannot build up an ever older backlog. */
 +#define MAX_QUEUED_REPORTS 32
 +
