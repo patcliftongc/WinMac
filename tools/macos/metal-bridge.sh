@@ -195,6 +195,8 @@ static int mfx_fg_enabled;
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
 static char fg_composite_tag;
+static char fg_ui_blend_key; // on a pipeline: its first target's blend word (graphics_args)
+static void fg_ui_note_present(id<MTLTexture> src, BOOL split); // fg-ui-split.h
 static BOOL fg_ui_split_env(BOOL proj, const char *uopt)
 {
     // Opt-in: on main the split ran only with M5 projection. Unset stays off on every chip until it is
@@ -1279,6 +1281,7 @@ static void fg_motion_result(BOOL fast)
         if (left) atomic_compare_exchange_strong(&fg_motion_hold, &left, left - 1);
     }
 }
+#include "fg-split-repeat.h"
 static void fg_drop_projection(void)
 {
     fg_composite_target = nil;
@@ -2437,9 +2440,10 @@ static NTSTATUS present(void *p)
             fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
                     a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
         fg_composite_target = nil;
+        if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
         BOOL replayGuard = NO;
-        int fg_paced_real = 0;
+        int fg_paced_real = 0, fg_bailed = 0;
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
@@ -2477,7 +2481,7 @@ static NTSTATUS present(void *p)
                                     fg != nil, (unsigned long)src.usage, (unsigned long)(fg ? fg.uiTextureUsage : 0),
                                     (unsigned long)fg_curr_color.usage, (unsigned long)(fg ? fg.colorTextureUsage : 0));
                         });
-                        BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg
+                        BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg_split_refusals < 8 && fg
                             && fg_project_color_format(src.pixelFormat)
                             && (fg_curr_color.usage & fg.colorTextureUsage) == fg.colorTextureUsage
                             && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
@@ -2611,7 +2615,12 @@ static NTSTATUS present(void *p)
                                 BOOL projected = project && !risky && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
                                     src, out_c, fg_depth_r32f, fg_motion_snap, mv_sx, mv_sy, fov_d,
                                     fg_snap_depth_rev != 0, reset_fg);
-                                if (!projected) {
+                                BOOL repeated = !projected && split && !mfx_split;
+                                fg_split_refused(split && !mfx_split && !reset_fg && !risky, projected);
+                                if (repeated) {
+                                    fg_project_ready = NO;
+                                    fg_repeat_picture(cb_interp, fence, src, out_c);
+                                } else if (!projected) {
                                     fg_project_ready = NO;
                                     fg.colorTexture = cur_c;
                                     fg.prevColorTexture = fg_prev_color;
@@ -2652,7 +2661,7 @@ static NTSTATUS present(void *p)
                                             (unsigned long)out_w, (unsigned long)out_h);
                                     });
                                 }
-                                fg_was_projected = projected;
+                                fg_was_projected = projected || repeated; // MetalFX starts afresh after either
                                 fg_need_reset = 0;
 
                                 u64 fg_seq = ++fg_interp_count;
@@ -2791,6 +2800,7 @@ static NTSTATUS present(void *p)
 
                                 if (bail_hold) {
                                     fg_paced_real = 0;
+                                    fg_bailed = 1; // made all the same: the history stays
                                     fg_pace_dt = 0.0;
                                 } else {
                                     fg_paced_real = 1;
@@ -2827,7 +2837,7 @@ static NTSTATUS present(void *p)
                                "needs the temporal upscaler: upscaler = temporal in settings.ini, WINMAC_FIDELITYFX_METALFX=temporal)");
             }
         }
-        if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real) {
+        if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !fg_bailed) {
             fg_drop_projection();
             atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
             fg_need_reset = 1;
@@ -4312,6 +4322,9 @@ static NTSTATUS make_graphics(void *p)
             // parallel pipeline creation cannot leave a stale HUD match.
             if (fg_ui_split_enabled && fg_composite_blend(a))
                 objc_setAssociatedObject(pipeline, &fg_composite_tag, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (fg_ui_split_enabled && (a->colors[0] == MTLPixelFormatRGBA8Unorm
+                                        || a->colors[0] == MTLPixelFormatRGB10A2Unorm || a->colors[0] == MTLPixelFormatBGR10A2Unorm))
+                objc_setAssociatedObject(pipeline, &fg_ui_blend_key, @(a->blend[0]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (fg_pass_capture_enabled() && a->fragment) {
                 unsigned cwrites = 0;
                 for (int ci = 0; ci < 8; ci++) {
@@ -6116,7 +6129,11 @@ static NTSTATUS submit(void *p)
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
-        if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
+        if (fg_composite_target) {
+            unsigned later = fg_tail_target_write_op(fg_composite_target, w, 0, a->words);
+            if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
+        }
+        fg_ui_note_stream(w, a->words);
         id<MTLCommandBuffer> commands = nil;
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;

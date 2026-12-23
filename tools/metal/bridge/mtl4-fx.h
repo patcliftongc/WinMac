@@ -136,7 +136,7 @@ static void mtl4_fx_init(void)
         }
         mtl4_at_pres_v = mtl4_make_arg_table(2, 0, 0, NO);
         mtl4_at_pres_f = mtl4_make_arg_table(4, 8, 0, NO);
-        mtl4_at_pres_c = mtl4_make_arg_table(6, 8, 0, NO);
+        mtl4_at_pres_c = mtl4_make_arg_table(7, 9, 0, NO);
         if (!mtl4_at_pres_v || !mtl4_at_pres_f || !mtl4_at_pres_c) return;
 
         id<MTL4CommandQueue> dq4 = [device newMTL4CommandQueue];
@@ -523,12 +523,13 @@ static int fg_pass_capture_mtl4(
 }
 
 #include "fg-settle.h"
+#include "fg-scene.h"
 
 static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain, BOOL settle) API_AVAILABLE(macos(26.0))
+    BOOL reset, NSMutableArray *fg_retain, BOOL settle, BOOL unsplit, BOOL layered) API_AVAILABLE(macos(26.0))
 {
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
@@ -594,15 +595,22 @@ static BOOL fg_project_encode_mtl4(
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     if (settle) {
-        // Flow blocks across and down, luma's scale, and what is on: the flow, the scene check, the swap mode's dot.
-        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, FG_FLOW_DIV, fg_settle_mode() == 2 ? 7 : 3 };
+        // Flow blocks across and down, luma's scale, and what is on: the flow, the scene check, the swap mode's dot, the
+        // HUD being in the picture, the HUD's cover beside a scene without it (fg-scene.h).
+        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, FG_FLOW_DIV, (fg_settle_mode() == 2 ? 7 : 3) | (unsplit ? 8 : 0) | (layered ? 16 : 0) };
         [at_c setAddress:fg_flow_field.gpuAddress atIndex:3];
         [at_c setAddress:fg_flow_scene.gpuAddress atIndex:4];
         [at_c setAddress:mtl4_pres_push(ubuf, uused, flow, sizeof(flow), fg_retain, NULL) atIndex:5];
     }
-    [ce setComputePipelineState:settle ? fg_settle_pso : fg_synthesize_pso];
     [at_c setTexture:current.gpuResourceID atIndex:2];
     [at_c setTexture:previous.gpuResourceID atIndex:3];
+    if (settle) {
+        [at_c setAddress:fg_hud_tiles.gpuAddress atIndex:6];
+        [at_c setTexture:(layered ? fg_scene_cover : ui).gpuResourceID atIndex:8];
+        if (layered && fg_retain) [fg_retain addObject:fg_scene_cover];
+    }
+    if (unsplit) fg_hud_encode(ce, at_c, outW, outH);
+    [ce setComputePipelineState:settle ? fg_settle_pso : fg_synthesize_pso];
     [at_c setTexture:ui.gpuResourceID atIndex:4];
     [at_c setTexture:dst.gpuResourceID atIndex:5];
     [ce dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:shape];
@@ -626,6 +634,7 @@ static BOOL fg_project_encode_mtl4(
             [fg_retain addObject:fg_flow_field];
             [fg_retain addObject:fg_flow_scene];
             [fg_retain addObject:fg_flow_bins];
+            [fg_retain addObject:fg_hud_tiles];
         }
     }
     mtl4_rfence_armed = 0;
@@ -670,7 +679,11 @@ static BOOL present_mtl4_body_impl(
     if (before_fg && mfx_fg_enabled && mfx_fg_ok && !(a->frame % 120))
         fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
                 a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
+    // The scene was taken before its HUD went over it: fg_curr_color has it, fg_scene_cover the HUD's alpha (fg-scene.h).
+    BOOL layered = split && fg_scene_shown;
+    fg_scene_next(src, a->pq != 0);
     fg_composite_target = nil;
+    if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
 
     int fg_seeded_this_frame = 0;
     int fg_paced_real = 0;
@@ -710,7 +723,7 @@ static BOOL present_mtl4_body_impl(
         if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
-            BOOL mfx_split = split;
+            BOOL mfx_split = split && !layered; // the settle step puts this HUD on top
             id<MTL4FXFrameInterpolator> fg4 = (id<MTL4FXFrameInterpolator>)mtl4_get_frame_interpolator(
                 src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                 mfx_split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
@@ -726,7 +739,7 @@ static BOOL present_mtl4_body_impl(
                             fg4 != nil, (unsigned long)src.usage, (unsigned long)(fg4 ? fg4.uiTextureUsage : 0),
                             (unsigned long)fg_curr_color.usage, (unsigned long)(fg4 ? fg4.colorTextureUsage : 0));
                 });
-                BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg4
+                BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg_split_refusals < 8 && fg4
                     && fg_project_color_format(src.pixelFormat)
                     && (fg_curr_color.usage & fg4.colorTextureUsage) == fg4.colorTextureUsage
                     && (fg_depth_r32f.usage & fg4.depthTextureUsage) == fg4.depthTextureUsage
@@ -743,6 +756,7 @@ static BOOL present_mtl4_body_impl(
                 && (fg_motion_snap.usage & fg4.motionTextureUsage) == fg4.motionTextureUsage) {
                 MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg4.colorTextureUsage;
                 MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg4.outputTextureUsage;
+                if (layered && ((fg_curr_color.usage & col_u) != col_u || !fg_settle_now())) layered = split = NO;
                 BOOL fmt_ok = fg_project_color_format(src.pixelFormat);
                 BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
                     && fg_project_size(in_w, in_h, out_w, out_h)
@@ -751,6 +765,14 @@ static BOOL present_mtl4_body_impl(
                     && ((split && fg_project_size(in_w, in_h, out_w, out_h)
                          && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead))
                         || separate);
+                // No HUD pass found: the settle step can keep the HUD still by itself, MetalFX moves it with the scene.
+                BOOL unsplit = !project && !split && !a->overlay && fg_settle_unsplit_on() && fg_settle_now()
+                    && fg_project_enabled && !fg_project_failed && fmt_ok && fg_project_size(in_w, in_h, out_w, out_h)
+                    && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead);
+                if (!project && !split && !a->overlay && !unsplit)
+                    fg_settle_unsplit_missed(fmt_ok, fg_project_size(in_w, in_h, out_w, out_h),
+                                             fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead));
+                project = project || unsplit;
                 if (project) out_u |= MTLTextureUsageShaderWrite;
                 BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
                     || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
@@ -869,8 +891,10 @@ static BOOL present_mtl4_body_impl(
                             }
 
                             BOOL reset_fg = fg_need_reset || fg_snap_reset;
-                            BOOL settle = project && fg_settle_now(); // it takes fast motion too, so the motion guard does not count
-                            BOOL risky = project && (reset_fg || (!settle && atomic_load(&fg_motion_hold)));
+                            BOOL settle = unsplit || (project && fg_settle_now()); // it takes fast motion too, so the motion guard does not count
+                            // With the HUD in the picture MetalFX is no way out of a reset. None is needed: a cut never gets
+                            // here (`cut`), and after a gap both pictures are real ones, so the step only goes without older motion.
+                            BOOL risky = project && !unsplit && !layered && (reset_fg || (!settle && atomic_load(&fg_motion_hold)));
                             if (project) {
                                 static int last_risk = -1;
                                 static unsigned notices;
@@ -893,8 +917,27 @@ static BOOL present_mtl4_body_impl(
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle);
-                            if (!projected) {
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, unsplit, layered);
+                            BOOL repeated = !projected && ((split && !mfx_split) || (unsplit && fg_split_refusals < 8));
+                            fg_split_refused(((split && !mfx_split) || unsplit) && !reset_fg && !risky, projected);
+                            fg_made_note(projected ? FG_MADE_HERE : repeated ? FG_MADE_REPEATED : FG_MADE_METALFX);
+                            if (repeated) {
+                                // MetalFX cannot take the HUD apart here, or would move it with the scene: show the picture again.
+                                fg_project_ready = NO;
+                                id<MTL4ComputeCommandEncoder> again = [cb_fg4 computeCommandEncoder];
+                                [again waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
+                                if (mtl4_rfence_armed) [again waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
+                                if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+                                    [again barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
+                                                 visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                                    mtl4_need_queue_bar = 0;
+                                }
+                                [again copyFromTexture:src toTexture:out_c];
+                                [again updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                [again endEncoding];
+                                mtl4_rfence_armed = 0;
+                                mtl4_last_was_render = 0;
+                            } else if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
                                 fg4.prevColorTexture = prev_c;
@@ -928,10 +971,17 @@ static BOOL present_mtl4_body_impl(
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
                             } else if (settle) {
+                                if (unsplit || layered) fg_ui_note_play();
+                                static BOOL scene_said;
+                                if (layered) ++fg_made_layered;
+                                if (layered && !scene_said) {
+                                    scene_said = YES;
+                                    fprintf(stderr, "winmac_metal: FG scene: frames are made without the HUD, which goes on top (%lux%lu)\n", (unsigned long)out_w, (unsigned long)out_h);
+                                }
                                 static dispatch_once_t m4_settle_notice;
                                 dispatch_once(&m4_settle_notice, ^{
-                                    fprintf(stderr, "winmac_metal: FG settle active (mtl4, %lux%lu to %lux%lu%s)\n", (unsigned long)in_w, (unsigned long)in_h,
-                                            (unsigned long)out_w, (unsigned long)out_h, fg_settle_mode() == 2 ? ", swapped every 8 s" : "");
+                                    fprintf(stderr, "winmac_metal: FG settle active (mtl4, %lux%lu to %lux%lu%s%s)\n", (unsigned long)in_w, (unsigned long)in_h,
+                                            (unsigned long)out_w, (unsigned long)out_h, fg_settle_mode() == 2 ? ", swapped every 8 s" : "", unsplit ? ", HUD kept still in the picture" : "");
                                 });
                             } else if (!fg_was_projected) {
                                 static dispatch_once_t m4_proj_notice;
@@ -945,8 +995,9 @@ static BOOL present_mtl4_body_impl(
                                 [cb_fg4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)fg_gth atIndex:1];
                                 fg_gtn = 1;
                             }
-                            fg_was_projected = projected;
+                            fg_was_projected = projected || repeated; // MetalFX starts afresh after either
                             fg_need_reset = 0;
+
 
                             [cb_fg4 endCommandBuffer];
                             [fg_retain addObject:fg4];
@@ -1038,11 +1089,14 @@ static BOOL present_mtl4_body_impl(
             drawable_interp = nil;
         }
     }
-    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real) {
+    // Not after WINMAC_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
+    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
         fg_drop_projection();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
     }
+
+    if (mfx_fg_enabled && !fg_disp_ready) fg_made_note(FG_MADE_NONE);
 
     if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
