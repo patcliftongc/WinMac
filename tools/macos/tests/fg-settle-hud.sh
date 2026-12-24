@@ -245,6 +245,43 @@ int main(int argc, char **argv)
         struct init_args ia = {.abi = ABI, .completion = (u64)(uintptr_t)words, .errors = (u64)(uintptr_t)(words + 1), .gpu_ns = (u64)(uintptr_t)(words + 2), .flags = 1};
         init(&ia);
         assert(ia.ok);
+        // Only exercise scene selection. No frame interpolation or Apple family 10 needed.
+        if (getenv("WINMAC_TEST_SCENE_RETRY")) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGB10A2Unorm
+                width:16 height:16 mipmapped:NO];
+            id<MTLTexture> src = [device newTextureWithDescriptor:desc];
+            assert(src);
+            mfx_fg_enabled = fg_project_enabled = YES;
+            // Only the presence of a pipeline is checked here. No work is submitted.
+            id<MTLFunction> f = [[device newLibraryWithSource:FG_SCENE_SOURCE options:nil error:nil] newFunctionWithName:@"wmScene"];
+            fg_settle_pso = [device newComputePipelineStateWithFunction:f error:nil];
+            assert(fg_settle_pso);
+            fg_scene_next(src, YES);
+            for (int i = 0; i < 8; i++) {
+                assert(fg_scene_on());
+                fg_scene_next(src, YES);
+                fg_split_refused(YES, NO);
+            }
+            for (int frame = 0; frame < 16; frame++) {
+                BOOL probe = fg_scene_on();
+                assert(fg_scene_on() == probe); // counting passes instead of pictures would shorten the wait
+                if (probe != (frame == 8)) {
+                    fprintf(stderr, "unexpected scene eligibility at frame %d: %d\n", frame, (int)probe);
+                    return 1;
+                }
+                fg_scene_next(src, YES);
+                fg_split_refused(probe, NO);
+                assert(fg_split_refusals == 8);
+            }
+            assert(fg_scene_on());
+            fg_scene_next(src, YES);
+            fg_split_refused(YES, YES);
+            assert(fg_scene_on() && !fg_split_refusals);
+            fg_scene_next(src, NO);
+            assert(!fg_scene_on());
+            puts("HDR scene retry passed");
+            return 0;
+        }
         if (gpu_family != 1010) { puts("not Apple family 10: only built"); return 0; }
         mfx_fg_init();
         assert(mfx_fg_enabled && fg_project_enabled && fg_settle_pso && mtl4_fx_is_ready);
@@ -347,6 +384,7 @@ run() {
     env WINMAC_METALFX_FG_HITCH_SKIP=1 WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METAL4_CMD=1 WINMAC_METAL_CACHE=0 \
         WINMAC_METALFX_FG_SETTLE_UNSPLIT="$1" "$tmp/t" $2 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 }
+(export WINMAC_TEST_SCENE_RETRY=1 WINMAC_METALFX_FG_SCENE=1; run 0 "")
 if [ "${1:-}" = --table ]; then run 0 --table; fi
 run 1 "${1:-}"
 if grep -q 'Frame Generation active' "$tmp/log"; then

@@ -15,6 +15,9 @@ static BOOL fg_scene_taken, fg_scene_shown;
 static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out; // the last picture presented
 static id<MTLComputePipelineState> fg_scene_pso;
 static BOOL fg_scene_failed;
+// A successful projection clears the refusal count. Without the unsplit path the scene itself may be the only
+// way to get one. After eight refusals, let it try on one picture in eight while MetalFX takes the others whole.
+static unsigned fg_scene_wait;
 
 static NSString *const FG_SCENE_SOURCE =
     @"#include <metal_stdlib>\n"
@@ -33,7 +36,7 @@ static BOOL fg_scene_on(void)
     static int on = -1;
     if (on < 0) { const char *e = getenv("WINMAC_METALFX_FG_SCENE"); on = !e || strcmp(e, "0") != 0; }
     if (!on || fg_scene_failed || !fg_scene_out.pq || !mfx_fg_enabled || !fg_project_enabled || fg_project_failed
-        || fg_settle_mode() != 1 || !fg_settle_pso || fg_split_refusals >= 8) return NO;
+        || fg_settle_mode() != 1 || !fg_settle_pso || (fg_split_refusals >= 8 && fg_scene_wait != 8)) return NO;
     if (!fg_scene_pso) {
         NSError *e = nil;
         id<MTLFunction> f = [[device newLibraryWithSource:FG_SCENE_SOURCE options:nil error:&e] newFunctionWithName:@"wmScene"];
@@ -96,4 +99,6 @@ static void fg_scene_next(id<MTLTexture> src, BOOL pq)
     fg_scene_out.h = src.height;
     fg_scene_out.format = src.pixelFormat;
     fg_scene_out.pq = pq && (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    // Count once per present, not once per pass checked by fg_scene_on.
+    fg_scene_wait = fg_scene_out.pq && fg_split_refusals >= 8 ? fg_scene_wait % 8 + 1 : 0;
 }
